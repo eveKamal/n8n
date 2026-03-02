@@ -1,0 +1,27 @@
+# Secrets — real env files only
+.env
+.env.local
+.env.production
+.env.staging
+!.env.example
+*.key
+secrets/
+credentials.json
+
+# n8n local exports with sensitive data
+*_with_secrets.json
+
+# Agent reports (local only)
+reports/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Node
+node_modules/
+
+# Python
+__pycache__/
+*.pyc
+.venv/

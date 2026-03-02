@@ -1,0 +1,104 @@
+name: CD — Deploy to n8n Cloud
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "workflows/**"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (no actual changes)"
+        type: boolean
+        default: false
+
+jobs:
+  deploy:
+    name: Deploy Workflows to n8n
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r agents/requirements.txt
+
+      - name: Pre-deploy verify
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPORTS_DIR: reports
+        run: python agents/verify/agent.py --mode pre
+
+      - name: Sync workflows to n8n Cloud
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+          REPORTS_DIR: reports
+        run: |
+          python - <<'EOF'
+          import json, os, sys
+          sys.path.insert(0, '.')
+          from agents.shared.n8n_client import N8nClient
+          from pathlib import Path
+
+          client = N8nClient()
+          dry_run = os.environ.get('DRY_RUN', 'false').lower() == 'true'
+
+          # Build ID→workflow map from n8n
+          existing = {w['id']: w for w in client.list_workflows()}
+          existing_by_name = {w['name']: w for w in existing.values()}
+
+          updated, created, skipped = [], [], []
+
+          for f in sorted(Path('workflows').glob('*.json')):
+              wf = json.loads(f.read_text())
+              name = wf.get('name')
+              wf_id = wf.get('id')
+
+              if wf_id and wf_id in existing:
+                  if not dry_run:
+                      client.update_workflow(wf_id, wf)
+                  updated.append(name)
+                  print(f'  ↑ Updated: {name}')
+              elif name in existing_by_name:
+                  actual_id = existing_by_name[name]['id']
+                  if not dry_run:
+                      client.update_workflow(actual_id, wf)
+                  updated.append(name)
+                  print(f'  ↑ Updated by name: {name}')
+              else:
+                  if not dry_run:
+                      client.create_workflow(wf)
+                  created.append(name)
+                  print(f'  + Created: {name}')
+
+          print(f'\nDeploy complete: {len(updated)} updated, {len(created)} created, {len(skipped)} skipped')
+          if dry_run:
+              print('DRY RUN — no actual changes made')
+          EOF
+        env:
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+
+      - name: Post-deploy verify
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPORTS_DIR: reports
+        run: python agents/verify/agent.py --mode post
+
+      - name: Upload deploy reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-reports
+          path: reports/

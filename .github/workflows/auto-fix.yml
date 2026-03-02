@@ -1,0 +1,141 @@
+name: Auto-Fix — Research → Plan → Execute → Verify
+
+on:
+  # Triggered automatically when health-check opens an issue
+  issues:
+    types: [opened, labeled]
+  # Or trigger manually
+  workflow_dispatch:
+    inputs:
+      workflow_id:
+        description: "Target workflow ID (optional)"
+        required: false
+      dry_run:
+        description: "Dry run (no actual changes)"
+        type: boolean
+        default: true
+
+jobs:
+  auto-fix:
+    name: Auto-Fix Pipeline
+    runs-on: ubuntu-latest
+    # Only run on issues labeled 'auto-detected' OR manual dispatch
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && contains(github.event.issue.labels.*.name, 'auto-detected'))
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r agents/requirements.txt
+
+      # ── Step 1: Research ────────────────────────────────────────────────────
+      - name: 🔍 Research Agent
+        id: research
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPORTS_DIR: reports
+        run: |
+          python agents/research/agent.py \
+            ${{ inputs.workflow_id && format('--workflow-id {0}', inputs.workflow_id) || '' }} \
+            --limit 20
+        continue-on-error: true  # failures detected = exit 1, but we continue
+
+      # ── Step 2: Plan ────────────────────────────────────────────────────────
+      - name: 📋 Plan Agent
+        id: plan
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPORTS_DIR: reports
+        run: python agents/plan/agent.py
+
+      # ── Step 3: Execute ─────────────────────────────────────────────────────
+      - name: ⚡ Execute Agent
+        id: execute
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPORTS_DIR: reports
+        run: |
+          python agents/execute/agent.py \
+            ${{ (inputs.dry_run == true || inputs.dry_run == 'true') && '--dry-run' || '' }}
+
+      # ── Step 4: Verify ──────────────────────────────────────────────────────
+      - name: 🔎 Verify Agent
+        id: verify
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPORTS_DIR: reports
+        run: python agents/verify/agent.py --mode post
+
+      # ── Commit exported workflows ────────────────────────────────────────────
+      - name: Commit workflow changes
+        if: steps.execute.outcome == 'success' && inputs.dry_run != 'true'
+        run: |
+          git config user.name "n8n-autofix-bot"
+          git config user.email "autofix@n8n-bot.local"
+          git add workflows/
+          git diff --staged --quiet || git commit -m "fix: auto-fix workflows via agent pipeline [skip ci]
+
+          Research → Plan → Execute → Verify pipeline run #${{ github.run_number }}
+          Triggered by: ${{ github.event_name }}"
+          git push
+
+      # ── Comment on issue ─────────────────────────────────────────────────────
+      - name: Comment on issue with results
+        if: github.event_name == 'issues'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const readLatest = (prefix) => {
+              try {
+                const files = fs.readdirSync('reports')
+                  .filter(f => f.startsWith(prefix)).sort().reverse();
+                return files.length ? fs.readFileSync(`reports/${files[0]}`, 'utf8') : '';
+              } catch { return ''; }
+            };
+
+            const verify = readLatest('verify_');
+            const status = '${{ steps.verify.outcome }}' === 'success' ? '✅ Fixed' : '❌ Still failing';
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `## Auto-Fix Pipeline Result: ${status}\n\n${verify.slice(0, 60000)}`
+            });
+
+            if ('${{ steps.verify.outcome }}' === 'success') {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                state: 'closed'
+              });
+            }
+
+      # ── Upload all reports ───────────────────────────────────────────────────
+      - name: Upload all reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: autofix-reports-${{ github.run_number }}
+          path: reports/
+          retention-days: 90

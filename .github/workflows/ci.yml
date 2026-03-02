@@ -1,0 +1,66 @@
+name: CI — Validate Workflows
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "workflows/**"
+      - "agents/**"
+  push:
+    branches: [main]
+    paths:
+      - "workflows/**"
+      - "agents/**"
+
+jobs:
+  verify-pre:
+    name: Pre-deploy Verification
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r agents/requirements.txt
+
+      - name: Run Verify Agent (pre-deploy)
+        env:
+          N8N_URL: ${{ secrets.N8N_URL }}
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPORTS_DIR: reports
+        run: python agents/verify/agent.py --mode pre
+
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-report
+          path: reports/
+
+  lint-workflows:
+    name: Lint Workflow JSON Files
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate all workflow JSON files
+        run: |
+          failed=0
+          for f in workflows/*.json; do
+            [ -f "$f" ] || continue
+            if python -m json.tool "$f" > /dev/null 2>&1; then
+              echo "✅ $f"
+            else
+              echo "❌ Invalid JSON: $f"
+              failed=1
+            fi
+          done
+          exit $failed
